@@ -797,6 +797,12 @@
             "maxLength": 80,
             "minLength": 1,
             "title": "Category"
+          },
+          "product_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_:-]{1,80}$",
+            "title": "Product Id",
+            "default": "TRAVEL-01"
           }
         },
         "additionalProperties": false,

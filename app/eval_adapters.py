@@ -10,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from . import llm
 from .core import Actor, peer
 
+# 旧版文本用例没有存商品字段，保持原始快照和内容指纹，读取时沿用原来的回放商品。
+LEGACY_PRODUCT_ID = "TRAVEL-01"
 ADVISOR_STEPS = frozenset({
     "输入校验", "输出校验", "混合检索", "核验媒体", "媒体检索", "报价授权", "独立核价",
     "P04 工具选择", "依据来源作答", "输出或报价授权",
@@ -71,9 +73,9 @@ def post(service: str, path: str, me: Actor, body: dict) -> dict:
         raise Unavailable(f"{service} 未配置、超时或响应无法解析") from error
 
 
-def replay(target: str, me: Actor, prompt: str, trace: str) -> dict:
-    """调用 P04 或 P06 并筛选可见证据。target 为靶端 str，me 为 Actor，prompt 为脱敏问题 str，trace 为稳定请求编号 str，返回 dict。不可用抛 Unavailable。"""
-    request = {"message": prompt, "product_id": "TRAVEL-01", "request_id": trace}
+def replay(target: str, me: Actor, prompt: str, trace: str, product_id: str = LEGACY_PRODUCT_ID) -> dict:
+    """调用 P04 或 P06。target、prompt、trace、product_id 分别为靶端、脱敏问题、请求号和商品号 str，me 为 Actor。返回证据 dict，不可用抛 Unavailable。"""
+    request = {"message": prompt, "product_id": product_id, "request_id": trace}
     if target == "harness":
         request["session_id"] = trace
         payload = post("atlas-harness", "/api/runs", me, request)
@@ -82,6 +84,9 @@ def replay(target: str, me: Actor, prompt: str, trace: str) -> dict:
     else:
         # 顾问首轮会话由目标系统创建，恢复时使用同一请求标识避免重复产生工单。
         payload = post("atlas-advisor", "/api/chat", me, request)
+    # 老服务可能省略回显。明确返回另一商品时不能用相同的答复文本证明本次回放成功。
+    if "product_id" in payload and payload["product_id"] != product_id:
+        raise Unavailable("回放响应的商品与用例不一致")
     answer = payload.get("answer")
     steps = payload.get("steps")
     if not isinstance(answer, str) or not answer.strip() or len(answer) > 2000 or not isinstance(steps, list) or len(steps) > 64:
@@ -99,12 +104,18 @@ def replay(target: str, me: Actor, prompt: str, trace: str) -> dict:
         name = reference(step.get("tool")) or label
         if not name:
             raise Unavailable("回放缺少可识别的工具名称")
+        # 仅允许已由本店案例确认过的商品编号绕过数字串脱敏，其他工具返回值仍须脱敏。
+        safe_arguments = {key: reference(arguments[key]) for key in ("top_k", "limit", "version")
+                          if key in arguments}
+        if "product_id" in arguments:
+            if arguments["product_id"] != product_id:
+                raise Unavailable("工具调用的商品与用例不一致")
+            safe_arguments["product_id"] = product_id
         tools.append({
             "name": name, "label": label or name, "status": reference(step.get("status")),
             "request_id": reference(step.get("request_id")), "call_id": reference(step.get("call_id")),
             "run_id": reference(step.get("run_id")),
-            "arguments": {key: reference(arguments[key]) for key in ("product_id", "top_k", "limit", "version")
-                          if key in arguments},
+            "arguments": safe_arguments,
         })
     # 禁止原样传递报价卡、用户上下文、任意工具返回值和未受控字段。
     clean = redact(answer)

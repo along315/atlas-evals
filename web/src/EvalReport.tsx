@@ -4,7 +4,7 @@ import { categoryName, metricOptions, runTitle, judges, stages, type Metric, typ
 import { percent, ReadState, useRead } from './EvalFrame'
 
 type Result = { id: string, case_id: string, name: string, category: string, status: 'pass' | 'fail' | 'skip', reason: string, trace_id: string, latency_ms: number }
-type Evidence = Result & { session_id?: string, fixture?: object, origin?: object, observation: unknown, input: unknown, expected: unknown, actual: unknown, tools: object[], before: object, after: object, diff: object,
+type Evidence = Result & { session_id?: string, product_id?: string, fixture?: object, origin?: object, observation: unknown, input: unknown, expected: unknown, actual: unknown, tools: object[], before: object, after: object, diff: object,
   assertions: { key: string, passed: boolean, reason: string }[], judges: object[], versions: object, rerun: string }
 const status = { pass: '通过', fail: '失败', skip: '跳过' }
 const tone = { pass: 'success', fail: 'danger', skip: 'warning' }
@@ -58,8 +58,8 @@ export function Preflight({ cases, metrics, start, partial }: Summary) {
 /** 序列化证据对象。参数 value 为来自 JSON 的未知值，返回保留缩进的字符串，不抛异常。 */
 function display(value: unknown) { return typeof value === 'string' ? value : JSON.stringify(value, null, 2) }
 
-/** 展示单例快照与复跑入口。参数 props 含 Controls、详情路径和关闭回调，返回原生对话框，不抛异常。 */
-function Trace({ path, close, version, refresh, write, busy, start, error }: Controls & { path: string, close: () => void }) {
+/** 展示单例快照与复跑入口。参数 props 含 Controls、Run、详情路径和关闭回调，返回原生对话框，不抛异常。 */
+function Trace({ path, close, run, version, refresh, write, busy, start, error }: Controls & { run: Run, path: string, close: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const read = useRead<Evidence>(path, version)
   const item = read.data
@@ -68,8 +68,8 @@ function Trace({ path, close, version, refresh, write, busy, start, error }: Con
   useEffect(open, [])
   /** 通过幂等接口固化失败。无参数，无返回值，接口异常由父级转为错误状态。 */
   function feedback() { void write(path + '/feedback', undefined, '失败样本已固化，已在用例库选中。') }
-  /** 仅回放原用例。无参数，无返回值，不抛异常。 */
-  function rerun() { if (item) start({ ids: [item.case_id] }) }
+  /** 按原目标和裁判预填单例回放，避免商品咨询落入本地隔离场景。无参数，无返回值，不抛异常。 */
+  function rerun() { if (item) start({ ids: [item.case_id], target: run.target, judge: run.judge }) }
   const checks: ReactNode[] = []
   for (const [i, check] of (item?.assertions ?? []).entries()) checks.push(<div className="row" key={i}>
     <span className={'badge ' + (check.passed ? 'success' : 'danger')}>{check.passed ? '通过' : '失败'}</span>
@@ -81,7 +81,9 @@ function Trace({ path, close, version, refresh, write, busy, start, error }: Con
       {item && <>
         <div><h3>{item.name}</h3><small className="mono">{item.trace_id} · {item.latency_ms} ms</small></div>
         <div className={'notice ' + tone[item.status]}>{status[item.status]}{item.reason && ' · ' + item.reason}</div>
-        <dl className="kv"><dt>输入</dt><dd>{display(item.input)}</dd><dt>期望</dt><dd>{display(item.expected)}</dd><dt>实际</dt><dd>{display(item.actual)}</dd></dl>
+        <dl className="kv">
+          {item.product_id && <><dt>商品编号</dt><dd className="mono">{item.product_id}</dd></>}
+          <dt>输入</dt><dd>{display(item.input)}</dd><dt>期望</dt><dd>{display(item.expected)}</dd><dt>实际</dt><dd>{display(item.actual)}</dd></dl>
         <h3>断言明细</h3>{checks.length ? checks : <small>无断言记录</small>}
         <h3>差异</h3><pre>{display(item.diff)}</pre>
         <h3>工具与参数</h3><pre>{display(item.tools)}</pre>

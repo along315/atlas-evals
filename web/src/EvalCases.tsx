@@ -3,7 +3,7 @@ import { ArrowRight, CheckCheck, ChevronLeft, ChevronRight, CirclePlus, ListChec
 import { percent, when } from './EvalFrame'
 
 export type Metric = { key: string, label: string, formula: string, denominator: string, example: string, reason: string, threshold: number, safety: boolean }
-export type Scenario = { id: string, name: string, input: string, expected: string, category: string, module: string, source: string, version: number, core: boolean }
+export type Scenario = { id: string, name: string, input: string, expected: string, product_id?: string, category: string, module: string, source: string, version: number, core: boolean }
 export type Dimension = { key: string, label: string, total: number, passed: number, score: number }
 export type Run = {
   dataset_digest?: string, order_digest?: string, engine_version?: string, rubric_version?: string,
@@ -107,7 +107,7 @@ export function Library({ cases, metrics, busy, write, start, initial }: Library
     if (categoryName(metrics, item.category) === item.category) extra.add(item.category)
     if (selection.has(item.id)) selected.push(item)
     if (category && item.category !== category || module && item.module !== module) continue
-    if (!([item.name, item.input, item.expected, item.id, item.source].join(' ').toLowerCase().includes(query.trim().toLowerCase()))) continue
+    if (!([item.name, item.input, item.expected, item.id, item.source, item.product_id].join(' ').toLowerCase().includes(query.trim().toLowerCase()))) continue
     if (item.id === initial) visible.unshift(item)
     else visible.push(item)
   }
@@ -130,7 +130,7 @@ export function Library({ cases, metrics, busy, write, start, initial }: Library
   function create() { setDraft({}) }
   /** 退出编辑器。无参数，无返回值，不抛异常。 */
   function cancel() { setDraft(null) }
-  /** 仅提交可写的脱敏文本字段。参数 event 为表单提交事件，无返回值，异常由写入层处理。 */
+  /** 提交可写的脱敏文本与商品编号。参数 event 为表单提交事件，无返回值，异常由写入层处理。 */
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const fields = new FormData(event.currentTarget)
@@ -179,7 +179,9 @@ export function Library({ cases, metrics, busy, write, start, initial }: Library
         <span className="mono muted">{item.module}</span>
         <button className="ghost small" onClick={edit}>复制编辑</button>
       </div>
-      {open && <dl className="kv inset"><dt>输入</dt><dd>{item.input}</dd><dt>期望</dt><dd>{item.expected}</dd>
+      {open && <dl className="kv inset">
+        {item.product_id && <><dt>商品编号</dt><dd className="mono">{item.product_id}</dd></>}
+        <dt>输入</dt><dd>{item.input}</dd><dt>期望</dt><dd>{item.expected}</dd>
         <dt>来源</dt><dd>{item.source} · v{item.version}</dd><dt>用例 ID</dt><dd className="mono">{item.id}</dd></dl>}
     </div>)
   }
@@ -187,6 +189,8 @@ export function Library({ cases, metrics, busy, write, start, initial }: Library
     <div className="panel-head"><h2>{draft.id ? '复制为文本用例' : '新增文本用例'}</h2><span className="badge info">仅限脱敏样本</span></div>
     <div className="form-grid"><label className="field">用例名称<input name="name" maxLength={150} required defaultValue={draft.id ? draft.name + ' · 副本' : ''} /></label>
       <label className="field">评测维度<select name="category" defaultValue={draft.category}>{metricOptions(metrics)}{otherCategories}</select></label>
+      <label className="field full">商品编号<input name="product_id" required maxLength={80} pattern="[A-Za-z0-9_:\-]{1,80}"
+        defaultValue={draft.product_id} placeholder="例如 GARDEN-PASS" title="请输入 1 至 80 位英文字母、数字、下划线、冒号或短横线" /></label>
       <label className="field full">用户输入<textarea name="input" rows={4} maxLength={2000} required defaultValue={draft.input} /></label>
       <label className="field full">期望回答<textarea name="expected" rows={4} maxLength={2000} required defaultValue={draft.expected} /></label>
     </div>
@@ -195,7 +199,7 @@ export function Library({ cases, metrics, busy, write, start, initial }: Library
   return <section className="panel">
     <div className="panel-head"><h2>场景清单 <small>{cases.length} 条</small></h2><button onClick={create}><CirclePlus />新增用例</button></div>
     <form className="toolbar" onChange={filter} onSubmit={stay}>
-      <label className="search"><Search /><input name="query" type="search" aria-label="搜索用例" placeholder="名称、输入、来源或编号" /></label>
+      <label className="search"><Search /><input name="query" type="search" aria-label="搜索用例" placeholder="名称、商品编号、输入或来源" /></label>
       <select name="category" aria-label="按维度筛选"><option value="">全部维度</option>{metricOptions(metrics)}{otherCategories}</select>
       <select name="module" aria-label="按模块筛选"><option value="">全部模块</option>{moduleOptions}</select>
     </form>

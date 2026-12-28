@@ -4,7 +4,7 @@ import json
 import re
 import time
 
-from .eval_adapters import Unavailable, judge_gateway, replay
+from .eval_adapters import LEGACY_PRODUCT_ID, Unavailable, judge_gateway, replay
 from .eval_cases import METRICS, digest
 from .eval_sandbox import execute
 from .core import Actor
@@ -76,14 +76,17 @@ def evaluate(case: dict, target: str, judge: str, me: Actor, trace_id: str, *, i
                             "engine": ENGINE_VERSION, "judge": judge, "rubric": JUDGE_VERSION},
                   rerun="curl -X POST -H 'Content-Type: application/json' -b cookies.txt "
                         "--data '" + json.dumps(payload) + "' \"$ATLAS_URL/api/runs\"")
+    external_case = case["request"]["kind"] == "text"
+    if external_case:
+        # 保留缺测时的预定商品，便于接口不可用或恢复中断后定位原始请求。
+        result["product_id"] = case.get("product_id", LEGACY_PRODUCT_ID)
     try:
         if interrupted:
             raise Unavailable("裁判调用期间进程中断，费用状态待核对，禁止自动重发")
-        external_case = case["request"]["kind"] == "text"
         if target in LOCAL_TARGETS and not external_case:
             observed = execute(case["request"], target)
         elif target in {"harness", "advisor"} and external_case:
-            observed = replay(target, me, case["input"], trace_id)
+            observed = replay(target, me, case["input"], trace_id, product_id=result["product_id"])
             result["versions"]["upstream"] = observed.pop("upstream")
             result["session_id"] = result["versions"]["upstream"]["session_id"] or trace_id
         else:

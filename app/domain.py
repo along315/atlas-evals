@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from . import llm
 from .core import Actor, audit, db, require
-from .eval_adapters import Unavailable, compare_models, redact
+from .eval_adapters import LEGACY_PRODUCT_ID, Unavailable, compare_models, redact
 from .eval_cases import LAYERS, METRICS, digest, discover, verify_catalog
 from .eval_scheduler import advance, create_run, report
 from .eval_store import (EvalCase, EvalResult, EvalRun, ModelComparison, evidence, load_cases, load_run,
@@ -32,6 +32,7 @@ class CaseInput(BaseModel):
     input: str = Field(min_length=1, max_length=2000)
     expected: str = Field(min_length=1, max_length=2000)
     category: str = Field(min_length=1, max_length=80)
+    product_id: str = Field(default=LEGACY_PRODUCT_ID, pattern=r"^[A-Za-z0-9_:-]{1,80}$")
 
 
 def default_judge() -> str:
@@ -61,8 +62,11 @@ class RunInput(BaseModel):
 
 def case_view(case: dict) -> dict:
     """筛选可展示样本字段。case 为快照 dict，返回 dict；缺少必要字段抛 KeyError。"""
-    return {key: case[key] for key in ("id", "name", "input", "expected", "category", "module", "source",
+    view = {key: case[key] for key in ("id", "name", "input", "expected", "category", "module", "source",
                                        "version", "core", "code")}
+    if case["request"]["kind"] == "text":
+        view["product_id"] = case.get("product_id", LEGACY_PRODUCT_ID)
+    return view
 
 
 @router.get("/metrics")
@@ -105,9 +109,13 @@ def sync_catalog(session: Database, me: Actor = Depends(require())) -> dict:
 @router.post("/cases")
 def import_case(body: CaseInput, session: Database, me: Evaluator) -> dict:
     """脱敏后按内容幂等入库。body 为 CaseInput，session 为 Session，me 为 Actor，返回样本 dict；无有效文本抛 422。"""
-    values = {key: redact(value) for key, value in body.model_dump().items()}
+    values = {key: redact(value) for key, value in body.model_dump(exclude={"product_id"}).items()}
     if not all(values.values()):
         raise HTTPException(422, "脱敏后缺少有效字段")
+    # 商品号经过独立格式校验，不能让自由文本的电话脱敏规则改写数字 SKU。
+    # 默认商品沿用旧快照结构，兼容历史去重指纹和暂停中的计划摘要。
+    if body.product_id != LEGACY_PRODUCT_ID:
+        values["product_id"] = body.product_id
     label = values["category"]
     category = label if label in METRICS else "task"
     specimen = dict(values, category=category, code="imports/" + digest(values)[:24], module="imports/" + label,
@@ -177,7 +185,10 @@ def result_detail(run_id: str, result_id: str, session: Database, me: Evaluator)
                                                  EvalResult.id == result_id))
     if row is None:
         raise HTTPException(404, "结果不存在")
-    return dict(row.evidence, id=row.id)
+    detail = dict(row.evidence, id=row.id)
+    if detail.get("fixture", {}).get("kind") == "text":
+        detail.setdefault("product_id", LEGACY_PRODUCT_ID)
+    return detail
 
 
 @router.post("/runs/{run_id}/results/{result_id}/feedback")
