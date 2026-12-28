@@ -1,0 +1,1 @@
+# 业务层仅使用标准库和项目已固定的 FastAPI、SQLAlchemy、Pydantic、httpx。
