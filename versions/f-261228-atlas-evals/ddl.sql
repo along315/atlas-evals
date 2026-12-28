@@ -83,6 +83,23 @@ CREATE TABLE eval_model_comparisons (
     PRIMARY KEY (id)
 );
 
+CREATE TABLE eval_suites (
+    id VARCHAR(40) NOT NULL,
+    shop_id VARCHAR(100) NOT NULL,
+    target VARCHAR(32) NOT NULL,
+    name VARCHAR(100) NOT NULL,
+    version INTEGER NOT NULL,
+    threshold DOUBLE PRECISION NOT NULL,
+    created_at BIGINT NOT NULL,
+    reviewer VARCHAR(128) NOT NULL,
+    manifest JSON NOT NULL,
+    dataset_digest VARCHAR(64) NOT NULL,
+    PRIMARY KEY (id),
+    UNIQUE (shop_id, target, name, version)
+);
+
+CREATE INDEX ix_eval_suite_shop_created ON eval_suites (shop_id, created_at);
+
 CREATE TABLE atlas_sessions (
     digest VARCHAR(64) NOT NULL,
     user_id VARCHAR(64) NOT NULL,
@@ -91,9 +108,9 @@ CREATE TABLE atlas_sessions (
     FOREIGN KEY(user_id) REFERENCES atlas_accounts (id) ON DELETE CASCADE
 );
 
-CREATE INDEX ix_atlas_sessions_user_id ON atlas_sessions (user_id);
-
 CREATE INDEX ix_atlas_sessions_expires ON atlas_sessions (expires);
+
+CREATE INDEX ix_atlas_sessions_user_id ON atlas_sessions (user_id);
 
 CREATE TABLE eval_results (
     id VARCHAR(40) NOT NULL,
@@ -107,6 +124,30 @@ CREATE TABLE eval_results (
     UNIQUE (shop_id, run_id, position),
     FOREIGN KEY(run_id) REFERENCES eval_runs (id),
     FOREIGN KEY(case_id) REFERENCES eval_cases (id)
+);
+
+CREATE TABLE eval_controls (
+    run_id VARCHAR(40) NOT NULL,
+    shop_id VARCHAR(100) NOT NULL,
+    suite_id VARCHAR(40) NOT NULL,
+    candidate_id VARCHAR(100),
+    summary JSON NOT NULL,
+    traces JSON NOT NULL,
+    PRIMARY KEY (run_id),
+    FOREIGN KEY(run_id) REFERENCES eval_runs (id),
+    FOREIGN KEY(suite_id) REFERENCES eval_suites (id)
+);
+
+CREATE TABLE eval_case_refs (
+    case_id VARCHAR(40) NOT NULL,
+    shop_id VARCHAR(100) NOT NULL,
+    event_key VARCHAR(64),
+    parent_id VARCHAR(40),
+    PRIMARY KEY (case_id),
+    UNIQUE (shop_id, event_key),
+    UNIQUE (shop_id, parent_id),
+    FOREIGN KEY(case_id) REFERENCES eval_cases (id),
+    FOREIGN KEY(parent_id) REFERENCES eval_cases (id)
 );
 
 COMMIT;

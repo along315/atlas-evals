@@ -73,3 +73,11 @@
 }
 
 [data-product="evals"] .run-identity { padding-block: 14px; font-size: 13px; }
+
+[data-product="evals"] {
+  .suite-freeze { margin-bottom: 16px; }
+  .suite-selected { border-color: var(--primary); }
+  .frame-shop { max-width: 25vw; overflow: hidden; text-overflow: ellipsis; }
+  .kv dd, .case-head, .module-grid, .panel h3 { overflow-wrap: anywhere; }
+  .panel pre { max-height: 360px; overflow: auto; }
+}

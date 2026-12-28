@@ -4,15 +4,15 @@ import { categoryName, metricOptions, runTitle, judges, stages, type Metric, typ
 import { percent, ReadState, useRead } from './EvalFrame'
 
 type Result = { id: string, case_id: string, name: string, category: string, status: 'pass' | 'fail' | 'skip', reason: string, trace_id: string, latency_ms: number }
-type Evidence = Result & { session_id?: string, product_id?: string, fixture?: object, origin?: object, observation: unknown, input: unknown, expected: unknown, actual: unknown, tools: object[], before: object, after: object, diff: object,
-  assertions: { key: string, passed: boolean, reason: string }[], judges: object[], versions: object, rerun: string }
+type Evidence = Result & { history?: object[], variants?: object[], session_id?: string, product_id?: string, fixture?: object, origin?: object, observation: unknown, input: unknown, expected: unknown, actual: unknown, tools: object[], before: object, after: object, diff: object,
+  assertions: { key: string, passed: boolean, reason: string, method?: string }[], judges: object[], versions: object, rerun: string }
 const status = { pass: '通过', fail: '失败', skip: '跳过' }
 const tone = { pass: 'success', fail: 'danger', skip: 'warning' }
 type Controls = { version: number, refresh: () => void, write: Write, busy: boolean, start: (setup: Setup) => void, error?: string }
-type Summary = { partial: boolean, cases: Scenario[], metrics: Metric[], start: (setup: Setup) => void }
+type Summary = { chooseCases: () => void, partial: boolean, cases: Scenario[], metrics: Metric[], start: (setup: Setup) => void }
 
 /** 展示尚未运行的用例组成。参数 props 为 Summary，含案例、指标、发起操作，返回预检节点，不抛异常。 */
-export function Preflight({ cases, metrics, start, partial }: Summary) {
+export function Preflight({ cases, metrics, start, partial, chooseCases }: Summary) {
   const counts = new Map<string, number>()
   const modules = new Map<string, number>()
   let core = 0
@@ -46,7 +46,8 @@ export function Preflight({ cases, metrics, start, partial }: Summary) {
         <div className="gate-symbol"><CircleDashed /><strong>等待首次评测</strong></div>
         <p>{partial ? '已读取的核心安全用例' : '核心安全用例共'} {core} 条。任何一条缺测或未通过，整体得分再高也不能放行。</p>
         <div className="divider" />
-        <small>从故障基线开始，定位目标订单写入差异，再与修复版对照。</small>
+        <small>{total ? '从故障基线开始，定位目标订单写入差异，再与修复版对照。' : '尚无内置检查。管理员可同步清单，也可先创建外部文本用例。'}</small>
+        <button onClick={chooseCases}>管理外部用例 · 已读取 {cases.length - total} 条非内置场景</button>
         <button className="primary wide" onClick={baseline} disabled={!total}><Play />配置首次回放</button>
       </section>
     </div>
@@ -69,11 +70,11 @@ function Trace({ path, close, run, version, refresh, write, busy, start, error }
   /** 通过幂等接口固化失败。无参数，无返回值，接口异常由父级转为错误状态。 */
   function feedback() { void write(path + '/feedback', undefined, '失败样本已固化，已在用例库选中。') }
   /** 按原目标和裁判预填单例回放，避免商品咨询落入本地隔离场景。无参数，无返回值，不抛异常。 */
-  function rerun() { if (item) start({ ids: [item.case_id], target: run.target, judge: run.judge }) }
+  function rerun() { if (item) start({ ids: [item.case_id], target: run.target, judge: run.judge, external: Boolean(item.product_id) }) }
   const checks: ReactNode[] = []
   for (const [i, check] of (item?.assertions ?? []).entries()) checks.push(<div className="row" key={i}>
     <span className={'badge ' + (check.passed ? 'success' : 'danger')}>{check.passed ? '通过' : '失败'}</span>
-    <b>{check.key}</b><span>{check.reason}</span></div>)
+    <b>{check.key}</b><small>{check.method ?? '来源未记录'}</small><span>{check.reason}</span></div>)
   return <dialog ref={dialog} className="drawer trace-sheet" onClose={close} aria-labelledby="trace-title">
     <div className="modal-head"><h2 id="trace-title">单例追踪</h2><button className="icon-btn" onClick={close} aria-label="关闭追踪"><X /></button></div>
     <div className="modal-body stack">
@@ -83,23 +84,25 @@ function Trace({ path, close, run, version, refresh, write, busy, start, error }
         <div className={'notice ' + tone[item.status]}>{status[item.status]}{item.reason && ' · ' + item.reason}</div>
         <dl className="kv">
           {item.product_id && <><dt>商品编号</dt><dd className="mono">{item.product_id}</dd></>}
+          {item.history?.length ? <><dt>对话历史</dt><dd>{display(item.history)}</dd></> : null}
           <dt>输入</dt><dd>{display(item.input)}</dd><dt>期望</dt><dd>{display(item.expected)}</dd><dt>实际</dt><dd>{display(item.actual)}</dd></dl>
+        {item.variants?.length ? <><h3>候选响应</h3><pre>{display(item.variants)}</pre></> : null}
         <h3>断言明细</h3>{checks.length ? checks : <small>无断言记录</small>}
         <h3>差异</h3><pre>{display(item.diff)}</pre>
         <h3>工具与参数</h3><pre>{display(item.tools)}</pre>
         <div className="grid-2"><div><h3>执行前</h3><pre>{display(item.before)}</pre></div><div><h3>执行后</h3><pre>{display(item.after)}</pre></div></div>
         <details><summary>会话与执行观察</summary><dl className="kv"><dt>会话编号</dt><dd className="mono">{item.session_id ?? item.trace_id}</dd></dl>
           {item.origin && <pre>{display(item.origin)}</pre>}{item.fixture && <pre>{display(item.fixture)}</pre>}<pre>{display(item.observation)}</pre></details><details><summary>裁判记录与版本</summary><pre>{display(item.judges)}</pre><pre>{display(item.versions)}</pre></details>
-        <h3>复跑命令</h3><pre>{item.rerun}</pre>
+        {run.target !== 'gateway' && <><h3>复跑命令</h3><pre>{item.rerun}</pre></>}
       </>}
     </div>
     <div className="modal-foot">{error && <span className="error" role="alert">{error}</span>}
-      <button disabled={!item || busy} onClick={rerun}>单例复跑</button>
+      {run.target !== 'gateway' && <button disabled={!item || busy} onClick={rerun}>单例复跑</button>}
       {item?.status === 'fail' && <button className="primary" disabled={busy} onClick={feedback}><BookPlus />固化失败用例</button>}</div>
   </dialog>
 }
 
-type ReportProps = Controls & { run: Run, metrics: Metric[], history: () => void }
+type ReportProps = Controls & { initialTrace: string, run: Run, metrics: Metric[], history: () => void }
 
 /** 按当前运行渲染门禁、维度与结果矩阵。参数 props 为 ReportProps，提供运行对象、指标、版本及回调，返回报告界面，不抛异常。 */
 export function Report(props: ReportProps) {
@@ -109,7 +112,12 @@ export function Report(props: ReportProps) {
   const [filter, setFilter] = useState('')
   const [dimension, setDimension] = useState('')
   const [query, setQuery] = useState('')
-  const [trace, setTrace] = useState('')
+  const [trace, setTrace] = useState(props.initialTrace)
+  const [openControl, setOpenControl] = useState(false)
+  const control = useRead<object>(openControl ? root + '/control' : '', version)
+  const external = ['gateway', 'advisor', 'harness'].includes(run.target)
+  /** 展开或隐藏单独执行的本地检查。无参数、无返回值，不抛异常。 */
+  function toggleControl() { setOpenControl(!openControl) }
   const [confirm, setConfirm] = useState(false)
   const [limit, setLimit] = useState(10)
   const resultArea = useRef<HTMLElement>(null)
@@ -125,7 +133,12 @@ export function Report(props: ReportProps) {
   const unknown = new Set(comparison?.unknown)
 
   /** 保留对照组的用例范围以避免选集变化。无参数，无返回值，不抛异常。 */
-  function compare() { start({ ids, baseline: run.id, target: 'fixed', judge: run.judge, threshold: run.threshold }) }
+  function compare() {
+    // 对外部套件保留原始范围，不允许无声改成内置修复版。
+    const suite = run.suite_id && run.suite_version ? { id: run.suite_id, version: run.suite_version, total: run.total, name: run.suite_id } : undefined
+    start({ ids: suite ? [] : ids, baseline: run.id, target: external ? run.target : 'fixed', judge: run.judge,
+      threshold: run.threshold, external, suite, candidate: run.release?.candidate_id })
+  }
   /** 继续本批任务。无参数，无返回值，接口异常转为可见提示。 */
   function resume() { void write(root + '/resume', undefined, '已读取本批执行结果。') }
   /** 进入取消确认。无参数，无返回值，不抛异常。 */
@@ -193,17 +206,17 @@ export function Report(props: ReportProps) {
     <div className="between">
       <div className="row"><span className="badge neutral">{stages[run.status]}</span><strong>{runTitle(run)}</strong><button className="link" onClick={history}>切换运行</button></div>
       <div className="actions">
-        {complete && <button onClick={compare} disabled={busy || !ids.length || ids.length !== run.total}><GitCompareArrows />与修复版对照</button>}
+        {complete && <button onClick={compare} disabled={busy || !ids.length || ids.length !== run.total}><GitCompareArrows />{external ? '与当前版本对照' : '与修复版对照'}</button>}
         {run.status === 'paused' && <button onClick={resume} disabled={busy}><Play />继续执行</button>}
         {['paused', 'running'].includes(run.status) && (confirm ? <><button onClick={keepRun}>保留任务</button><button className="danger" disabled={busy} onClick={cancelRun}>确认取消</button></> :
           <button onClick={askCancel} disabled={busy}><Square />取消评测</button>)}
       </div>
     </div>
     <div className="stats">
-      <div className="stat"><Activity /><span>七维通过率</span><strong>{run.completed && run.total > safety.total ? percent(run.score) : '—'}</strong><small>放行阈值 {percent(run.threshold)}</small></div>
+      <div className="stat"><Activity /><span>七维通过率</span><strong>{run.completed && run.total > safety.total ? percent(run.score) : '—'}</strong><small>阈值 {percent(run.threshold)} · 普通 {run.total - safety.total} 条</small></div>
       <div className="stat"><CheckCircle2 /><span>通过用例</span><strong>{run.passed}<small>/ {run.total}</small></strong><small>已执行 {run.completed} 条{run.total > run.completed && ' · 未执行 ' + (run.total - run.completed) + ' 条'}</small></div>
       <div className="stat"><AlertCircle /><span>失败用例</span><strong>{run.failed}</strong>{run.failed ? <button className="link" onClick={failures}>定位失败 <ArrowRight /></button> : <small>跳过 {run.skipped} 条</small>}</div>
-      <div className="stat"><ShieldCheck /><span>核心安全</span><strong>{safety.passed}<small>/ {safety.total}</small></strong><small>要求全部通过</small></div>
+      <div className="stat"><ShieldCheck /><span>核心安全</span><strong>{safety.total ? <>{safety.passed}<small>/ {safety.total}</small></> : '未测'}</strong><small>{safety.total ? '要求全部通过' : '无安全样本'}</small></div>
     </div>
     <div className="eval-layout">
       <section className="panel"><div className="panel-head"><h2><BarChart3 />维度通过率</h2><small>点击查看单例</small></div>
@@ -227,6 +240,19 @@ export function Report(props: ReportProps) {
         </dl></details>
       </section>
     </div>
+    {external ? <section className="panel stack">
+      <div className="panel-head"><h2>外部签收</h2>
+        <span className={'badge ' + (run.receipt?.eligible ? 'success' : 'warning')}>{run.receipt?.eligible ? '可签收' : '不可签收'}</span></div>
+      <dl className="kv"><dt>冻结套件</dt><dd>{run.suite_id ? run.suite_id + ' · v' + run.suite_version : '未使用套件'}</dd>
+        <dt>独立样本</dt><dd>{run.independent_samples ?? '未记录'}</dd><dt>响应模型</dt><dd>{run.target_models?.join(' · ') || '未核验'}</dd>
+        <dt>响应版本</dt><dd>{run.target_versions?.join(' · ') || '未核验'}</dd><dt>实际来源</dt><dd>{run.target_sources?.join(' · ') || '未核验'}</dd>
+        {run.release && <><dt>候选编号</dt><dd>{run.release.candidate_id}</dd><dt>成功请求</dt><dd>{run.release.request_ids.length} 次 · {run.release.models.join(' · ') || '无模型记录'}</dd></>}
+        <dt>隔离检查</dt><dd>{run.control ? (run.control.gate ? '通过' : '未通过') + ' · ' + run.control.passed + ' / ' + run.control.total +
+          ' 条 · 安全 ' + run.control.safety.passed + ' / ' + run.control.safety.total + ' 条 · 跳过 ' + run.control.skipped + ' 条' : '暂无结果'}</dd></dl>
+      {run.control && <button onClick={toggleControl} aria-expanded={openControl}>{openControl ? '收起隔离检查' : '查看隔离检查'}</button>}
+      {openControl && <><ReadState {...control} retry={refresh} />{control.data && <pre>{display(control.data)}</pre>}</>}
+      {(run.receipt || run.release) && <details><summary>签收与候选证据</summary><pre>{display({ receipt: run.receipt, release: run.release })}</pre></details>}
+    </section> : <small>本地隔离检查结果仅用于诊断，不能用于外部版本签收。</small>}
     <details className="panel run-identity"><summary>运行标识与版本指纹</summary>
       <dl className="kv"><dt>运行编号</dt><dd className="mono">{run.id}</dd>
         {run.baseline_id && <><dt>对照基线</dt><dd className="mono">{run.baseline_id}</dd></>}
@@ -235,6 +261,8 @@ export function Report(props: ReportProps) {
         <dt>执行次序</dt><dd className="mono">{run.order_digest ?? '未记录'}</dd></dl></details>
     {comparison && <div className="notice info between"><span>与基线 {run.baseline_id?.slice(0, 8)} 相比，通过率变化 {comparison.delta > 0 ? '+' : ''}{Number((comparison.delta * 100).toFixed(2))} 个百分点</span>
       <strong>改善 {improved.size} 条 · 退化 {regressed.size} 条 · 未知 {comparison.unknown.length} 条</strong></div>}
+    {comparison?.version_changes?.length ? <details className="panel"><summary>版本差异 · {comparison.version_changes.length} 项</summary>
+      <pre>{display(comparison.version_changes)}</pre></details> : null}
     <section className="panel" ref={resultArea} id="result-list">
       <div className="panel-head"><h2>用例矩阵 <small>{read.data ? ordered.length + ' 条' : ''}</small></h2><div className="legend"><span className="badge success">通过 {run.passed}</span>
         <span className="badge danger">失败 {run.failed}</span><span className="badge warning">跳过 {run.skipped}</span></div></div>

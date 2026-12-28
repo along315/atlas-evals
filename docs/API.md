@@ -8,11 +8,18 @@
 | POST | `/api/auth/login` | 校验 Login、Request 来源和 Session，给 Response 设置 Cookie，返回身份字典，失败抛 401 或 429 |
 | POST | `/api/auth/logout` | 从 Request 读取令牌，在 Session 和 Response 同时撤销，返回状态字典，数据库异常回滚 |
 | GET | `/api/auth/me` | 返回 Actor 身份字典，身份缺失由依赖抛 401 |
-| GET | `/api/audit` | 按 Actor 店铺从 Session 分页读取审计，返回字典，越权或页码无效抛 403 或 422 |
+| GET | `/api/audit` | 按 Actor 店铺从 Session 分页读取审计，整数 limit 和 offset 限制范围，可选追踪串筛选；返回字典，越权或参数无效抛 HTTPException |
+| GET | `/ready` | 接收 Request，仅返回包含 ready 布尔值的 JSONResponse，未就绪为 503，无预期异常 |
+| GET | `/api/admin/readiness` | 按 Request 与已认证管理员 me（Actor）实时核验本店，返回字典，未登录或越权由依赖抛 HTTPException |
 | GET | `/api/metrics` | 读取评测指标 |
 | GET | `/api/cases` | 分页读取用例 |
 | POST | `/api/cases` | 脱敏后按内容幂等入库 |
 | POST | `/api/catalog/sync` | 管理员给已有店铺追加受审样本版本 |
+| POST | `/api/cases/{case_id}/versions` | 固化修订版 |
+| GET | `/api/suites` | 读取外部套件 |
+| POST | `/api/suites` | 审核冻结外部任务 |
+| GET | `/api/badcases` | 读取本店高频失败 |
+| GET | `/api/runs/{run_id}/control` | 回查本地强制对照 |
 | POST | `/api/runs` | 按计划创建评测 |
 | GET | `/api/runs` | 倒序查看运行 |
 | GET | `/api/runs/{run_id}` | 读取单次汇总 |

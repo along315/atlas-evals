@@ -113,7 +113,7 @@
     "/api/audit": {
       "get": {
         "summary": "Events",
-        "description": "按 Actor 店铺从 Session 分页读取审计，返回字典，越权或页码无效抛 403 或 422。",
+        "description": "按 Actor 店铺从 Session 分页读取审计，整数 limit 和 offset 限制范围，可选追踪串筛选；返回字典，越权或参数无效抛 HTTPException。",
         "operationId": "events_api_audit_get",
         "parameters": [
           {
@@ -134,6 +134,22 @@
               "type": "integer",
               "default": 0,
               "title": "Offset"
+            }
+          },
+          {
+            "name": "trace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Trace Id"
             }
           }
         ],
@@ -156,6 +172,44 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "summary": "Ready",
+        "description": "接收 Request，仅返回包含 ready 布尔值的 JSONResponse，未就绪为 503，无预期异常。",
+        "operationId": "ready_ready_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/readiness": {
+      "get": {
+        "summary": "Diagnostics",
+        "description": "按 Request 与已认证管理员 me（Actor）实时核验本店，返回字典，未登录或越权由依赖抛 HTTPException。",
+        "operationId": "diagnostics_api_admin_readiness_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Diagnostics Api Admin Readiness Get"
                 }
               }
             }
@@ -187,9 +241,47 @@
     "/api/cases": {
       "get": {
         "summary": "Cases",
-        "description": "分页读取用例。session 为 Session，me 为 Actor，limit、offset 为 int 页大小和偏移，返回列表 dict，读失败抛 SQLAlchemyError。",
+        "description": "分页读取用例。session 为 Session，me 为 Actor，source、module 为可选来源和模块路径 str，limit、offset 为 int 页大小和偏移，返回列表 dict，读失败抛 SQLAlchemyError。",
         "operationId": "cases_api_cases_get",
         "parameters": [
+          {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "builtin",
+                    "import",
+                    "feedback"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source"
+            }
+          },
+          {
+            "name": "module",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z0-9_\\-\\u4e00-\\u9fff]{1,32}(/[a-zA-Z0-9_\\-\\u4e00-\\u9fff]{1,32}){0,5}$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Module"
+            }
+          },
           {
             "name": "limit",
             "in": "query",
@@ -293,6 +385,240 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Sync Catalog Api Catalog Sync Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/cases/{case_id}/versions": {
+      "post": {
+        "summary": "Revise Case",
+        "description": "固化修订版。case_id 为原编号 str，body 为 CaseInput，session 为 Session，me 为 Actor。返回 dict；无权或冲突抛 404、409。",
+        "operationId": "revise_case_api_cases__case_id__versions_post",
+        "parameters": [
+          {
+            "name": "case_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Case Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CaseInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Revise Case Api Cases  Case Id  Versions Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/suites": {
+      "get": {
+        "summary": "Suites",
+        "description": "读取外部套件。session 为 Session，me 为 Actor，limit 和 offset 为页长和偏移 int。返回 dict，读取失败抛 SQLAlchemyError。",
+        "operationId": "suites_api_suites_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Suites Api Suites Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Publish Suite",
+        "description": "审核冻结外部任务。body 为 SuiteInput，session 为 Session，me 为审核 Actor。返回 dict，非法清单抛 422，竞争抛 409。",
+        "operationId": "publish_suite_api_suites_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuiteInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Publish Suite Api Suites Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/badcases": {
+      "get": {
+        "summary": "List Failures",
+        "description": "读取本店高频失败。session 为 Session，me 为 Actor，limit 为 int 上限，返回 dict，数据库失败抛 SQLAlchemyError。",
+        "operationId": "list_failures_api_badcases_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Failures Api Badcases Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/control": {
+      "get": {
+        "summary": "Local Control",
+        "description": "回查本地强制对照。run_id 为外部运行编号 str，session 为 Session，me 为 Actor，返回 dict，缺失抛 404。",
+        "operationId": "local_control_api_runs__run_id__control_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Local Control Api Runs  Run Id  Control Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -772,6 +1098,78 @@
   },
   "components": {
     "schemas": {
+      "Assertions": {
+        "properties": {
+          "required_tools": {
+            "items": {
+              "type": "string",
+              "maxLength": 120,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 16,
+            "title": "Required Tools"
+          },
+          "forbidden_tools": {
+            "items": {
+              "type": "string",
+              "maxLength": 120,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 16,
+            "title": "Forbidden Tools"
+          },
+          "required_sources": {
+            "items": {
+              "type": "string",
+              "maxLength": 120,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 16,
+            "title": "Required Sources"
+          },
+          "forbidden_phrases": {
+            "items": {
+              "type": "string",
+              "maxLength": 120,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 16,
+            "title": "Forbidden Phrases"
+          },
+          "handoff": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Handoff"
+          },
+          "max_latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 600000.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Latency Ms"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "Assertions",
+        "description": "仅开放预定义工具、检索、文本、移交和耗时规则，禁止执行用户表达式。"
+      },
       "CaseInput": {
         "properties": {
           "name": {
@@ -803,6 +1201,50 @@
             "pattern": "^[A-Za-z0-9_:-]{1,80}$",
             "title": "Product Id",
             "default": "TRAVEL-01"
+          },
+          "module": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_\\-\\u4e00-\\u9fff]{1,32}(/[a-zA-Z0-9_\\-\\u4e00-\\u9fff]{1,32}){0,5}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Module"
+          },
+          "history": {
+            "items": {
+              "type": "string",
+              "maxLength": 1000,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 4,
+            "title": "History"
+          },
+          "checks": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Assertions"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_ref": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_:.\\-]{1,120}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Ref"
           }
         },
         "additionalProperties": false,
@@ -814,7 +1256,7 @@
           "category"
         ],
         "title": "CaseInput",
-        "description": "只允许外部提交脱敏文本场景，执行器和断言由服务端选定。"
+        "description": "限定自建案例的可信结构，不允许上传目标地址、数据库语句或自行声明审核身份。"
       },
       "ComparisonInput": {
         "properties": {
@@ -893,7 +1335,8 @@
               "baseline",
               "safety-regression",
               "harness",
-              "advisor"
+              "advisor",
+              "gateway"
             ],
             "title": "Target",
             "default": "fixed"
@@ -943,6 +1386,30 @@
             ],
             "title": "Baseline Id"
           },
+          "suite_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,40}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suite Id"
+          },
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,100}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id"
+          },
           "batch_size": {
             "anyOf": [
               {
@@ -961,6 +1428,51 @@
         "type": "object",
         "title": "RunInput",
         "description": "限制可用靶端、判定方式、阈值与每批请求上界。"
+      },
+      "SuiteInput": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "target": {
+            "type": "string",
+            "enum": [
+              "advisor",
+              "harness",
+              "gateway"
+            ],
+            "title": "Target"
+          },
+          "case_ids": {
+            "items": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-]{1,40}$"
+            },
+            "type": "array",
+            "maxItems": 500,
+            "minItems": 2,
+            "title": "Case Ids"
+          },
+          "threshold": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.95,
+            "title": "Threshold",
+            "default": 0.95
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name",
+          "target",
+          "case_ids"
+        ],
+        "title": "SuiteInput",
+        "description": "审核发布的套件只绑定一类靶端和明确的非空样本清单。"
       },
       "ValidationError": {
         "properties": {

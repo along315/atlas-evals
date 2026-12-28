@@ -95,12 +95,20 @@ def save_case(session: Session, me: Actor, specimen: dict) -> dict:
     session.add(EvalCase(id=key, shop_id=me.shop_id, source=stored["source"],
                          fingerprint=signature, specimen=stored, created_at=now_ms()))
     audit(session, me, "eval.case.created", key, {"source": stored["source"]})
+    origin = specimen.get("origin") or {}
     try:
+        if origin.get("event_key") or origin.get("parent_id"):
+            # 快照和业务事件占位同一事务提交，避免冲突后残留孤立样本。
+            session.flush()
+            session.add(EvalCaseRef(case_id=key, shop_id=me.shop_id, event_key=origin.get("event_key"),
+                                    parent_id=origin.get("parent_id")))
         session.commit()
     except IntegrityError:
         session.rollback()
         previous = session.scalar(query)
         if previous is None:
+            if origin.get("event_key") or origin.get("parent_id"):
+                raise HTTPException(409, "来源事件或样本版本已有不同内容，请刷新核对") from None
             raise
         return previous.specimen
     return stored
@@ -138,3 +146,44 @@ class ModelComparison(Base):
     shop_id: Mapped[str] = mapped_column(String(100))
     created_at: Mapped[int] = mapped_column(BigInteger)
     report: Mapped[dict] = mapped_column(JSON)
+
+
+class EvalSuite(Base):
+    """审核员冻结的外部测试集，保留每个目标的版本链、样本摘要和最低通过率。"""
+
+    __tablename__ = "eval_suites"
+    __table_args__ = (UniqueConstraint("shop_id", "target", "name", "version"),
+                      Index("ix_eval_suite_shop_created", "shop_id", "created_at"))
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    shop_id: Mapped[str] = mapped_column(String(100))
+    target: Mapped[str] = mapped_column(String(32))
+    name: Mapped[str] = mapped_column(String(100))
+    version: Mapped[int]
+    threshold: Mapped[float]
+    created_at: Mapped[int] = mapped_column(BigInteger)
+    reviewer: Mapped[str] = mapped_column(String(128))
+    manifest: Mapped[list] = mapped_column(JSON)
+    dataset_digest: Mapped[str] = mapped_column(String(64))
+
+
+class EvalControl(Base):
+    """外部运行专属的本地对照证据，避免混用两条链路的样本和费用。"""
+
+    __tablename__ = "eval_controls"
+    run_id: Mapped[str] = mapped_column(ForeignKey("eval_runs.id"), primary_key=True)
+    shop_id: Mapped[str] = mapped_column(String(100))
+    suite_id: Mapped[str] = mapped_column(ForeignKey("eval_suites.id"))
+    candidate_id: Mapped[str | None] = mapped_column(String(100))
+    summary: Mapped[dict] = mapped_column(JSON)
+    traces: Mapped[list] = mapped_column(JSON)
+
+
+class EvalCaseRef(Base):
+    """按店铺约束外部事件重送和样本版本分叉，关联键仅保留去标识摘要。"""
+
+    __tablename__ = "eval_case_refs"
+    __table_args__ = (UniqueConstraint("shop_id", "event_key"), UniqueConstraint("shop_id", "parent_id"))
+    case_id: Mapped[str] = mapped_column(ForeignKey("eval_cases.id"), primary_key=True)
+    shop_id: Mapped[str] = mapped_column(String(100))
+    event_key: Mapped[str | None] = mapped_column(String(64))
+    parent_id: Mapped[str | None] = mapped_column(ForeignKey("eval_cases.id"))

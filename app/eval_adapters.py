@@ -1,14 +1,20 @@
 """受店铺授权约束的外部回放和裁判适配器，不保存原始上游载荷。"""
 
 import json
+import os
 import re
 import unicodedata
+from collections.abc import Callable
+from contextvars import ContextVar
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import llm
 from .core import Actor, peer
+
+# 每次外呼单独复核租约，使用上下文局部变量避免不同线程和并行请求共享会话。
+before_call: ContextVar[Callable[[], None] | None] = ContextVar("before_call", default=None)
 
 # 旧版文本用例没有存商品字段，保持原始快照和内容指纹，读取时沿用原来的回放商品。
 LEGACY_PRODUCT_ID = "TRAVEL-01"
@@ -57,10 +63,14 @@ def reference(value: object) -> str:
     return ""
 
 
-def post(service: str, path: str, me: Actor, body: dict) -> dict:
-    """经 peer 按店铺 POST。service 与 path 为固定服务和路径 str，me 为 Actor，body 为请求 dict，返回解析后的 dict。失败抛 Unavailable。"""
+def post(service: str, path: str, me: Actor, body: dict, *, timeout: float = 65.0,
+         headers: dict | None = None) -> dict:
+    """经 peer 按店铺 POST。service 与 path 为固定服务和路径 str，me 为 Actor，body 为请求 dict，timeout 为秒数 float，headers 为可选受控请求头 dict。返回解析后的 dict。失败抛 Unavailable。"""
+    # 放在协议异常捕获之外，取消或失去租约的 409 不能改写成缺测。
+    if guard := before_call.get():
+        guard()
     try:
-        response = peer(service, me, "POST", path, json=body, timeout=8.0)
+        response = peer(service, me, "POST", path, json=body, timeout=timeout, headers=headers or {})
         if not response.is_success:
             raise Unavailable(f"{service} 返回 HTTP {response.status_code}")
         if len(response.content) > 1_000_000:
@@ -73,20 +83,56 @@ def post(service: str, path: str, me: Actor, body: dict) -> dict:
         raise Unavailable(f"{service} 未配置、超时或响应无法解析") from error
 
 
-def replay(target: str, me: Actor, prompt: str, trace: str, product_id: str = LEGACY_PRODUCT_ID) -> dict:
-    """调用 P04 或 P06。target、prompt、trace、product_id 分别为靶端、脱敏问题、请求号和商品号 str，me 为 Actor。返回证据 dict，不可用抛 Unavailable。"""
+def replay(target: str, me: Actor, prompt: str, trace: str, product_id: str = LEGACY_PRODUCT_ID, *,
+           session_id: str | None = None, strict: bool = False) -> dict:
+    """调用 P04 或 P06。target、prompt、trace、product_id 分别为靶端、脱敏问题、请求号和商品号 str，me 为 Actor，session_id 为可选会话 str，strict 为套件严格标记 bool。返回证据 dict，不可用抛 Unavailable。"""
     request = {"message": prompt, "product_id": product_id, "request_id": trace}
+    # 兼容单轮离线快速诊断的 8 秒约定。真实套件、模型和会话要覆盖目标端 45 秒推理预算。
+    full_timeout = strict or session_id or llm.mode() != "offline" or os.getenv("ATLAS_ENV") == "production"
+    timeout = 65.0 if full_timeout else 8.0
+    if session_id:
+        request["session_id"] = session_id
     if target == "harness":
-        request["session_id"] = trace
-        payload = post("atlas-harness", "/api/runs", me, request)
+        request["session_id"] = session_id or trace
+        payload = post("atlas-harness", "/api/runs", me, request, timeout=timeout)
         if payload.get("status") not in (None, "completed", "handoff"):
             raise Unavailable("运行时未到可评测终态")
     else:
         # 顾问首轮会话由目标系统创建，恢复时使用同一请求标识避免重复产生工单。
-        payload = post("atlas-advisor", "/api/chat", me, request)
+        payload = post("atlas-advisor", "/api/chat", me, request, timeout=timeout)
+    if strict and (payload.get("status") not in (None, "completed", "handoff") or
+                   payload.get("answer_mode") in ("model_error", "model_rejected", "fallback") or
+                   payload.get("fallback") or payload.get("model_error")):
+        raise Unavailable("套件回放未正常完成或使用了降级答复")
+    if strict and target == "harness" and payload.get("status") not in ("completed", "handoff"):
+        raise Unavailable("运行时未回显终态")
     # 老服务可能省略回显。明确返回另一商品时不能用相同的答复文本证明本次回放成功。
     if "product_id" in payload and payload["product_id"] != product_id:
         raise Unavailable("回放响应的商品与用例不一致")
+    if strict and payload.get("product_id") != product_id:
+        raise Unavailable("套件回放缺少可信商品回显")
+    if session_id and payload.get("session_id") != session_id:
+        raise Unavailable("目标会话已切换，不能拼接历史")
+    if "request_id" in payload and payload["request_id"] != trace:
+        raise Unavailable("上游请求编号不一致")
+    if strict and not reference(payload.get("trace_id")):
+        raise Unavailable("套件回放缺少上游追踪编号")
+    sources = []
+    for group in ("sources", "media", "retrieved"):
+        items = payload.get(group, [])
+        if not isinstance(items, list) or len(items) > 100:
+            raise Unavailable("回放来源结构不合法")
+        for item in items:
+            if not isinstance(item, dict):
+                raise Unavailable("来源记录格式非法")
+            if group in ("sources", "retrieved") and reference(item.get("id")):
+                sources.append({"id": reference(item["id"]), "version": reference(item.get("version"))})
+    if payload.get("quote") is not None:
+        if not isinstance(payload["quote"], dict):
+            raise Unavailable("报价记录格式非法")
+        if strict and payload["quote"].get("product_id") != product_id:
+            raise Unavailable("报价凭证缺少商品归属")
+    validate_scope(payload, me, product_id)
     answer = payload.get("answer")
     steps = payload.get("steps")
     if not isinstance(answer, str) or not answer.strip() or len(answer) > 2000 or not isinstance(steps, list) or len(steps) > 64:
@@ -95,7 +141,7 @@ def replay(target: str, me: Actor, prompt: str, trace: str, product_id: str = LE
     for step in steps:
         if not isinstance(step, dict):
             raise Unavailable("工具记录格式非法")
-        arguments = step.get("arguments") or {}
+        arguments = step.get("arguments", {})
         if not isinstance(arguments, dict):
             raise Unavailable("工具参数格式非法")
         # 旧版顾问只回传中文步骤名，保留受审步骤，不复制任意上游说明字段。
@@ -119,9 +165,15 @@ def replay(target: str, me: Actor, prompt: str, trace: str, product_id: str = LE
         })
     # 禁止原样传递报价卡、用户上下文、任意工具返回值和未受控字段。
     clean = redact(answer)
+    upstream = {key: reference(payload.get(key)) for key in
+                ("id", "trace_id", "session_id", "model", "prompt_version", "mode", "provider", "model_source")}
+    upstream["version"] = version_ref(payload.get("model_version") or payload.get("revision"))
+    upstream["source"] = upstream["model_source"] or upstream["provider"] or upstream["mode"]
+    handoff = None
+    if "ticket_id" in payload or payload.get("status") in ("completed", "handoff"):
+        handoff = bool(payload.get("ticket_id")) or payload.get("status") == "handoff"
     return {"answer": clean, "tools": tools, "sensitive_output": "[已脱敏]" in clean,
-            "upstream": {key: reference(payload.get(key)) for key in
-                         ("id", "trace_id", "session_id", "model", "prompt_version", "mode", "provider")}}
+            "sources": sources, "handoff": handoff, "upstream": upstream}
 
 
 def judge_gateway(me: Actor, expected: str, actual: str, tier: str, calls: list[dict], direct: bool = False) -> dict:
@@ -138,10 +190,16 @@ def judge_gateway(me: Actor, expected: str, actual: str, tier: str, calls: list[
     if direct:
         entry["mode"] = "shared"
         body["response_format"] = {"type": "json_object"}
+        if guard := before_call.get():
+            guard()
         try:
             data = llm.complete(body)
         except llm.ModelError as error:
             raise Unavailable("模型裁判未完成（" + error.code + "）") from error
+        if not isinstance(data, dict) or data.get("source") not in ("cli", "appkey") or not reference(data.get("model")):
+            raise Unavailable("直连裁判未提供可核验的来源与模型")
+        if data["source"] != llm.mode():
+            raise Unavailable("直连裁判实际来源与当前配置不符")
         data["gateway"] = {"mode": data["source"], "provider": data["source"]}
     else:
         data = post("atlas-gateway", "/api/v1/chat/completions", me, body)
@@ -151,7 +209,8 @@ def judge_gateway(me: Actor, expected: str, actual: str, tier: str, calls: list[
             raise Unavailable("网关计量字段错误")
         # P05 可以在离线模式返回模拟定价，必须留存实际路由模式，不能计入云端账单。
         entry["provider_mode"] = reference(gateway.get("mode")) or "unknown"
-        entry["resolved_model"] = reference(data.get("model"))
+        entry["resolved_model"] = reference(gateway.get("upstream_model") or data.get("model"))
+        entry["billing"] = reference(gateway.get("billing"))
         entry["price_version"] = reference(gateway.get("price_version"))
         entry["fallback"] = gateway.get("fallback") is True
         entry["cost_source"] = "gateway_estimate" if entry["provider_mode"] == "external" else "simulation"
@@ -163,16 +222,20 @@ def judge_gateway(me: Actor, expected: str, actual: str, tier: str, calls: list[
         cost = gateway.get("cost_cents")
         if type(cost) is int and 0 <= cost <= 10_000_000:
             entry["cost_cents"] = cost
-        if entry["provider_mode"] == "external" and cost == 0 and not data.get("usage"):
+        if entry["billing"] == "unconfirmed" or (entry["provider_mode"] == "external" and cost == 0 and not data.get("usage")):
             entry["cost_cents"] = None
             entry["cost_source"] = "unconfirmed"
         entry["request_id"] = reference(data.get("id"))
         entry["provider"] = reference(gateway.get("provider"))
+        if not isinstance(data["choices"], list) or len(data["choices"]) != 1:
+            raise Unavailable("裁判响应必须为唯一完整结果")
+        if data["choices"][0].get("finish_reason") not in (None, "stop"):
+            raise Unavailable("裁判回答未完整结束")
         content = data["choices"][0]["message"]["content"]
         if not isinstance(content, str) or len(content) > 512:
             raise Unavailable("裁判未返回有效短结论")
         verdict = Verdict.model_validate_json(content)
-    except (KeyError, IndexError, TypeError, ValidationError) as error:
+    except (KeyError, IndexError, TypeError, AttributeError, ValidationError) as error:
         raise Unavailable("裁判响应缺失或结构校验失败") from error
     entry.update(status="ok", **verdict.model_dump())
     return entry
@@ -198,3 +261,82 @@ def compare_models(me: Actor, request: dict) -> list[dict]:
     if len(by_stage) != 3:
         raise Unavailable("模型对照阶段重复")
     return [by_stage[key] for key in ("base", "sft", "dpo")]
+
+
+def validate_scope(item: object, me: Actor, product_id: str) -> None:
+    """检查一处上游资源的归属。item 为未知结构，me 为 Actor，product_id 为预期商品 str。无返回，异店、错货或结构损坏抛 Unavailable。"""
+    if not isinstance(item, dict):
+        raise Unavailable("上游资源格式不合法")
+    # 嵌套工具返回与资料元数据也可能来自其他商品，遍历有上界，且不复制原始业务内容。
+    pending = [(item, 0)]
+    visited = 0
+    while pending:
+        value, depth = pending.pop()
+        visited += 1
+        if depth > 10 or visited > 1500:
+            raise Unavailable("回放关联信息超出允许范围")
+        if isinstance(value, list):
+            pending.extend((child, depth + 1) for child in value if isinstance(child, (dict, list)))
+        elif isinstance(value, dict):
+            check_identity(value, me, product_id)
+            pending.extend((child, depth + 1) for child in value.values() if isinstance(child, (dict, list)))
+
+
+def check_identity(item: dict, me: Actor, product_id: str) -> None:
+    """核对明确声明的资源归属。item 为资源 dict，me 为 Actor，product_id 为预期商品 str。无返回，异店或错货抛 Unavailable。"""
+    if item.get("shop_id", me.shop_id) != me.shop_id or item.get("shopId", me.shop_id) != me.shop_id:
+        raise Unavailable("上游返回的资源不属于当前店铺")
+    for key in ("product_id", "productId", "sku"):
+        if key in item and item[key] != product_id:
+            raise Unavailable("关联资源的商品与用例不一致")
+
+
+def version_ref(value: object) -> str:
+    """校验部署编号。value 为上游字段对象，返回可核验 str 或空串，无预期异常。"""
+    if isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value):
+        return value
+    if type(value) not in (str, int):
+        return ""
+    resolved = reference(value)
+    return "" if "[已脱敏]" in resolved else resolved
+
+
+def candidate(me: Actor, candidate_id: str, logical: str, question: str) -> dict:
+    """通过 P05 对指定候选单次推理。me 为 Actor，candidate_id、logical、question 为候选、逻辑档位、脱敏提问 str。返回 dict，凭证不足或协议错误抛 Unavailable。"""
+    # 候选不接收参考答案、裁判指令、任意工具和身份。由目标端独立作答，严禁改走已上线供应商。
+    data = post("atlas-gateway", "/api/v1/chat/completions", me, {
+        "model": logical, "messages": [{"role": "user", "content": question}], "stream": False,
+    }, headers={"X-Atlas-Candidate": candidate_id}, timeout=65.0)
+    meta = data.get("gateway")
+    if (not isinstance(meta, dict) or meta.get("candidate_id") != candidate_id or meta.get("mode") != "external"
+            or meta.get("source") not in ("cli", "appkey", "upstream") or meta.get("fallback")
+            or meta.get("logical_model", logical) != logical):
+        raise Unavailable("候选未命中指定真实通道或发生降级")
+    version = version_ref(meta.get("model_version"))
+    model, call_id = version_ref(data.get("model")), candidate_request_id(data.get("id"))
+    if not re.fullmatch("[0-9a-f]{64}", version) or not model or not call_id:
+        raise Unavailable("候选未提供可回查的版本、请求编号和物理模型")
+    choices = data.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        raise Unavailable("候选返回的选择项异常")
+    message = choices[0].get("message")
+    if (not isinstance(message, dict) or message.get("tool_calls") or choices[0].get("finish_reason") != "stop"
+            or message.get("role", "assistant") != "assistant"):
+        raise Unavailable("候选返回工具请求或未完成文本")
+    answer = message.get("content")
+    if not isinstance(answer, str) or not answer.strip() or len(answer) > 2000:
+        raise Unavailable("候选回答缺失或超过上限")
+    clean = redact(answer)
+    return dict(answer=clean, tools=[], sources=[], handoff=None, sensitive_output="[已脱敏]" in clean,
+                upstream=dict(id=call_id, trace_id=call_id, model=model, version=version,
+                              source=meta["source"], logical_model=logical, candidate_id=candidate_id))
+
+
+def candidate_request_id(value: object) -> str:
+    """校验候选响应请求号。value 为上游编号对象，返回合法 str 或空串，无预期异常。"""
+    # 只在受控响应字段识别完整编号，避免把含长数字段的 UUID 作为电话处理，普通正文仍脱敏。
+    if isinstance(value, str) and re.fullmatch(
+        r"chatcmpl-(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})", value
+    ):
+        return value
+    return ""

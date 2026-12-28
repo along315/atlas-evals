@@ -2,13 +2,13 @@
 
 用同一批案例回放两个版本。逐例比对工具参数、操作前后状态、回答和安全断言，追踪表面答对但订单写错的故障。
 
-[查看实机操作视频 · 21.8 秒](docs/media/walkthrough.mp4)　[快速启动](docs/QUICKSTART.md)　[接口清单](docs/API.md)　[工程实现](docs/ENGINEERING.md)　[验收记录](docs/VERIFICATION.md)
+[查看实机操作视频 · 27.9 秒](docs/media/walkthrough.mp4)　[五轮复审与复验](docs/RELEASE.md)　[快速启动](docs/QUICKSTART.md)　[接口清单](docs/API.md)　[工程实现](docs/ENGINEERING.md)　[验收记录](docs/VERIFICATION.md)
 
 ![智能体评测的操作工作台](docs/media/overview.png)
 
 ## 运行自己的实例
 
-需要 Linux、Bash、Docker Engine 和 Compose 插件、Buildx、Python 3、OpenSSL、GNU coreutils 与 flock。使用能读取此私有仓库的 GitHub 账号。Docker 会构建前后端并准备 PostgreSQL，首次启用 CLI 时会下载本地模型。无需在宿主机安装 Node 或单独维护 PostgreSQL。
+需要 Linux、Bash、Docker Engine 和 Compose 插件、Buildx、Python 3、OpenSSL、GNU coreutils 与 flock。公开仓库可以直接克隆。Docker 会构建前后端并准备 PostgreSQL，首次启用 CLI 时会下载本地模型。无需在宿主机安装 Node 或单独维护 PostgreSQL。
 
 ```bash
 git clone https://github.com/along315/atlas-evals.git
@@ -21,9 +21,24 @@ curl -fsS http://127.0.0.1:8613/health
 
 打开 [本机工作台](http://127.0.0.1:8613/)，使用刚创建的账号和交互输入的口令登录。默认仅监听回环地址。远程部署需要 HTTPS 代理，按[正式部署与恢复](docs/QUICKSTART.md)初始化。
 
-管理员或评测人员先同步内置案例目录，也可在 /api/cases 登记脱敏样本。运行时保留目标、阈值、数据摘要和基线编号。命令行可用 python -m app.eval_gate --target fixed。将目标改成 safety-regression 应得到非零退出码。
+## 把一条本店问答变成可回放的用例
 
+1. 运营或管理员进入「用例库」→「新增用例」。用例名称填“通行证激活”，评测维度选「知识检索」，商品编号填 `GARDEN-PASS`，业务模块填 `garden/entry`。
+2. 用户输入填“植物园通行证如何激活？”，期望回答填“在植物园入口扫码激活。”。点击「保存用例」，按「外部自建」筛选并搜索名称，展开核对商品编号、输入和期望。
+3. 回放前，在同店商品顾问 P06 登记商品并发布这条知识，分别在本端 `ATLAS_PEERS_JSON` 和对端 `ATLAS_SERVICES_JSON` 配好相互匹配的服务身份。勾选用例点「评测所选」，目标选「智能商品顾问」，回答裁判选「离线裁判」并开始评测。核对实际回复、来源与跳过原因。单例结果仅供诊断。
+4. 默认文字 CLI 可供「共享模型裁判」使用，无法代替被测服务。若暂时没有对端，由管理员单独「同步内置用例」，从「新建评测」选「修复版」和「离线裁判」检查隔离流程。内置场景不会回放刚才的本店问答。
 
+## 冻结评测套件与候选门禁
+
+原有隔离回归与外部目标混跑会造成缺测。现在冻结人工审核的案例，同时核验隔离安全回归和实际候选的两档回答。缺测会阻止签收。
+
+本地合成集仅用于回归。上线须依据目标商品的独立样本、风险阈值与模型版本重新签收。
+
+[业务复核](docs/BUSINESS_REVIEW.md) · [页面复核](docs/FRONTEND_REVIEW.md) · [部署与账号](docs/DEPLOYMENT_REVIEW.md) · [升级和回退](docs/UPGRADE.md) · [就绪检查](docs/READINESS.md)
+
+下图来自本机 HTTPS 配置，使用独立空库创建管理员后登录。没有导入演练数据。部署时先用 `/health` 确认进程存活，再检查 `/ready` 和管理员接口 `/api/admin/readiness`。上游凭据及模型效果另行验收。
+
+![智能体评测首次登录](docs/media/production.png)
 
 ## 复现视频中的案例
 
@@ -72,6 +87,10 @@ flowchart LR
 
 | 命令 | 作用 |
 |---|---|
+| `./scripts/verify-release.sh fresh` | 用正式配置从版本 SQL 建立独立空库，检查两店权限、会话与本仓业务 |
+| `./scripts/verify-release.sh upgrade` | 通过 Git 历史恢复上版结构，带数据升级并执行相同检查 |
+| `./scripts/atlas.sh account create editor shop-a operator 运营` | 交互创建独立岗位账号 |
+| `./scripts/atlas.sh account revoke editor shop-a operator` | 撤销该账号已有会话 |
 | `./scripts/atlas.sh config` | 校验配置，不输出完整密钥 |
 | `./scripts/atlas.sh test` | 构建页面并在隔离容器中运行后端测试 |
 | `./scripts/atlas.sh logs app` | 查看近期应用日志 |

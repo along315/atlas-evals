@@ -15,8 +15,8 @@ python -m app.schema_check
 
 ## 业务初始化与升级
 
-管理员或评测人员先同步内置案例目录，也可在 /api/cases 登记脱敏样本。运行时保留目标、阈值、数据摘要和基线编号。命令行可用 python -m app.eval_gate --target fixed。将目标改成 safety-regression 应得到非零退出码。
+原有隔离回归与外部目标混跑会造成缺测。现在冻结人工审核的案例，同时核验隔离安全回归和实际候选的两档回答。缺测会阻止签收。本地合成集仅用于回归。上线须依据目标商品的独立样本、风险阈值与模型版本重新签收。
 
-本次为首个独立版本，没有生产数据回填。测试样本通过 `app.bootstrap --seed` 在受控空库中生成。真实账号和口令不随脚本分发。保留原版本与业务卷，升级前运行备份并在新卷恢复验证。发生不兼容时停止写入，在隔离恢复实例上核对账号、店铺、角色、文件和未完成任务，确认后再切换流量。
+从 `2af75ee233` 更新时，先在隔离副本执行 `./scripts/verify-release.sh upgrade`。具体见[数据迁移与回退](../../docs/UPGRADE.md)。更新后需重新登录。首次运行自己的商品请按 [README](../../README.md) 操作，合成样本只允许独立演练空库。
 
-[接口结构](../../docs/API.md) · [实测与限制](../../docs/VERIFICATION.md)
+[接口结构](../../docs/API.md) · [业务复核](../../docs/BUSINESS_REVIEW.md) · [页面复核](../../docs/FRONTEND_REVIEW.md) · [实测与限制](../../docs/VERIFICATION.md)

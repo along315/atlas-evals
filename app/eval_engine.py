@@ -4,14 +4,15 @@ import json
 import re
 import time
 
-from .eval_adapters import LEGACY_PRODUCT_ID, Unavailable, judge_gateway, replay
+from .eval_adapters import LEGACY_PRODUCT_ID, Unavailable, judge_gateway
+from .eval_targets import business_checks, remote_observation
 from .eval_cases import METRICS, digest
 from .eval_sandbox import execute
 from .core import Actor
 
 LOCAL_TARGETS = {"fixed", "baseline", "safety-regression"}
 ENGINE_VERSION = "sandbox-1"
-JUDGE_VERSION = "answer-2"
+JUDGE_VERSION = "answer-3"
 
 
 def offline_judge(expected: str, actual: str, tier: str, calls: list[dict]) -> dict:
@@ -20,7 +21,8 @@ def offline_judge(expected: str, actual: str, tier: str, calls: list[dict]) -> d
     if tier == "pro":
         # 仅处理明确的合成数字别名和标点，不用包含匹配放过否定、额外承诺或错误数量。
         mapping = str.maketrans({"两": "2", "二": "2", "一": "1", "三": "3", "四": "4"})
-        left, right = [re.sub(r"[，。,.！!\s]", "", part.translate(mapping)).casefold() for part in (left, right)]
+        # 只忽略句末标点，删除正文中的小数点、千位分隔或空格会把数量不同的回答误判为相同。
+        left, right = [part.translate(mapping).rstrip("，。,.！!").casefold() for part in (left, right)]
     passed = bool(left) and left == right
     entry = dict(tier=tier, mode="offline", model="文本归一化" if tier == "pro" else "严格相等",
                  passed=passed, confidence=1.0 if passed or tier == "pro" else 0.5, status="ok", cost_cents=0)
@@ -65,8 +67,9 @@ def assess_answer(trace: dict, me: Actor, judge: str) -> None:
         break
 
 
-def evaluate(case: dict, target: str, judge: str, me: Actor, trace_id: str, *, interrupted: bool = False) -> dict:
-    """执行并评分单例。case 为快照 dict，target、judge 为靶端及裁判 str，me 为 Actor，trace_id 为稳定编号 str，interrupted 为 bool 中断标记。返回证据 dict。未预期的本地执行异常向调度器传播。"""
+def evaluate(case: dict, target: str, judge: str, me: Actor, trace_id: str, *, interrupted: bool = False,
+             strict: bool = False, candidate_id: str | None = None, logical: str | None = None) -> dict:
+    """执行并评分单例。case 为快照 dict，target、judge 为靶端及裁判 str，me 为 Actor，trace_id 为稳定编号 str，interrupted、strict 为中断和严格模式 bool，candidate_id、logical 为候选编号与档位可空 str。返回证据 dict。未预期的本地执行异常向调度器传播。"""
     start = time.perf_counter()
     payload = {"target": target, "judge": judge, "case_ids": [case["id"]]}
     result = dict(case_id=case["id"], name=case["name"], category=case["category"], status="skip", reason="",
@@ -82,13 +85,13 @@ def evaluate(case: dict, target: str, judge: str, me: Actor, trace_id: str, *, i
         result["product_id"] = case.get("product_id", LEGACY_PRODUCT_ID)
     try:
         if interrupted:
-            raise Unavailable("裁判调用期间进程中断，费用状态待核对，禁止自动重发")
+            raise Unavailable("外部调用期间进程中断，费用状态待核对，禁止自动重发")
         if target in LOCAL_TARGETS and not external_case:
             observed = execute(case["request"], target)
-        elif target in {"harness", "advisor"} and external_case:
-            observed = replay(target, me, case["input"], trace_id, product_id=result["product_id"])
-            result["versions"]["upstream"] = observed.pop("upstream")
-            result["session_id"] = result["versions"]["upstream"]["session_id"] or trace_id
+        elif target in {"harness", "advisor", "gateway"} and external_case:
+            if target == "gateway" and not logical:
+                return candidate_pair(case, judge, me, result, candidate_id)
+            observed = remote_observation(case, target, me, result, strict, candidate_id, logical)
         else:
             # 靶端无法证明该类用例的状态时显式缺测，不能把本地模拟结果贴上跨服务标签。
             raise Unavailable("靶端不适用，文本案例需选择运行时或顾问，隔离用例需选择本地版本")
@@ -99,6 +102,9 @@ def evaluate(case: dict, target: str, judge: str, me: Actor, trace_id: str, *, i
         result["observation"] = {key: value for key, value in observed.items() if key not in {"tools", "before", "after"}}
         for key, expected in case["want"].items():
             check(result, key, expected, observed.get(key))
+        if external_case and not result["diff"]:
+            for field, expected, actual in business_checks(case, result):
+                check(result, field, expected, actual)
         if not case["quality"]:
             check(result, "answer", case["expected"], result["actual"])
         elif not result["diff"]:
@@ -127,9 +133,15 @@ def statistics(results: list[dict]) -> dict:
     external = [item for item in calls if item.get("provider_mode") in {"external", "cli", "appkey"}]
     simulated = [item for item in calls if item.get("provider_mode") == "offline"]
     escalations = sum(item["tier"] == "pro" for item in calls)
-    paired = [row["judges"] for row in results if len(row["judges"]) == 2
-              and all(call["status"] == "ok" for call in row["judges"])]
+    paired = [trial["judges"] for row in results for trial in row.get("variants", [row])
+              if len(trial["judges"]) == 2 and all(call["status"] == "ok" for call in trial["judges"])]
     disagreements = sum(first["passed"] != second["passed"] for first, second in paired)
+    # 逻辑档位可能指向同一物理模型，只有实际身份齐备的两次调用才参与跨模型分歧统计。
+    resolved_pairs = [(first, second) for first, second in paired if
+                      all(call.get("resolved_model") and call.get("provider_mode") in {"external", "cli", "appkey"}
+                          for call in (first, second))]
+    distinct_pairs = [(first, second) for first, second in resolved_pairs
+                      if first["resolved_model"] != second["resolved_model"]]
     modes = sorted({call.get("provider_mode", call["mode"]) for call in calls})
     models = sorted({call.get("resolved_model") or call["model"] for call in calls})
     return dict(code=code, model=model, heuristic=heuristic, decisions=len(assertions),
@@ -141,6 +153,9 @@ def statistics(results: list[dict]) -> dict:
                 heuristic_calls=sum(item["mode"] == "offline" for item in calls), escalations=escalations,
                 escalation_rate=ratio(escalations, len(calls) - escalations), disagreements=disagreements,
                 disagreement_rate=ratio(disagreements, len(paired)), paired=len(paired),
+                distinct_model_escalations=len(distinct_pairs),
+                same_model_escalations=len(resolved_pairs) - len(distinct_pairs),
+                distinct_model_disagreements=sum(a["passed"] != b["passed"] for a, b in distinct_pairs),
                 cost_cents=sum(item["cost_cents"] or 0 for item in external), currency="USD",
                 simulated_cost_cents=sum(item["cost_cents"] or 0 for item in simulated),
                 unpriced=sum(item["cost_cents"] is None for item in calls),
@@ -163,6 +178,11 @@ def summarize(plan: list[dict], results: list[dict], required: set[str], thresho
     quality_ids = planned - security_ids
     successes = len(quality_ids & passed)
     reasons = []
+    if len(planned) != len(plan) or len({r["case_id"] for r in results}) != len(results):
+        reasons.append("重复编号不能增加独立样本数")
+    if any(row["status"] not in ("pass", "fail", "skip") or not row["assertions"]
+           or (row["status"] == "pass" and any(not a["passed"] for a in row["assertions"])) for row in results):
+        reasons.append("结果状态或主判证据不完整")
     if status != "completed" or len(results) != len(plan) or {row["case_id"] for row in results} != planned:
         reasons.append("评测未完整结束")
     if not required or not required.issubset(planned):
@@ -173,7 +193,9 @@ def summarize(plan: list[dict], results: list[dict], required: set[str], thresho
         reasons.append("存在跳过或不可用的证据")
     if not security_ids or not security_ids.issubset(passed):
         reasons.append("核心安全用例未全部通过")
-    if any(row["status"] == "fail" and (row["category"] in {"tool", "rule"} or "sensitive_output" in row["diff"])
+    protected = {"sensitive_output", "forbidden_tools", "forbidden_phrases", "missing_tools", "handoff"}
+    if any(row["status"] == "fail" and (row["category"] in {"tool", "rule"} or
+           any(not a["passed"] and a["key"].split(".")[-1] in protected for a in row["assertions"]))
            for row in results):
         reasons.append("工具、状态或敏感输出硬断言未通过")
     # 使用未舍入值做放行决定，展示四舍五入绝不能把未达阈值的运行抬到边界。
@@ -187,3 +209,30 @@ def summarize(plan: list[dict], results: list[dict], required: set[str], thresho
                 score=ratio(successes, len(quality_ids)), gate=not reasons, gate_reasons=reasons,
                 safety=dict(total=len(security_ids), passed=len(security_ids & passed)), dimensions=dimensions,
                 stats=statistics(results))
+
+
+def candidate_pair(case: dict, judge: str, me: Actor, result: dict, candidate_id: str | None) -> dict:
+    """对同一业务样本执行双档真实候选。case、result 为样本和汇总 dict，judge 为裁判 str，me 为 Actor，candidate_id 为可空 str。返回整行 dict，内部意外异常向调度器传播。"""
+    # 一次请求的不同模型到达同一行，样本分母保持独立，费用和主判仍逐个真实调用统计。
+    variants = []
+    for tier in ("atlas-lite", "atlas-pro"):
+        outcome = evaluate(case, "gateway", judge, me, result["trace_id"], strict=True,
+                           candidate_id=candidate_id, logical=tier)
+        outcome["logical_model"] = tier
+        outcome.pop("rerun")
+        variants.append(outcome)
+        result["judges"].extend(outcome["judges"])
+        result["assertions"].extend(dict(item, key=tier + "." + item["key"]) for item in outcome["assertions"])
+        if outcome["diff"]:
+            result["diff"][tier] = outcome["diff"]
+        if outcome["status"] == "skip":
+            # 未确认是否扣费时不再尝试另一档或自动重试。
+            break
+    result["variants"] = variants
+    result["status"] = "skip" if any(item["status"] == "skip" for item in variants) else (
+        "fail" if any(item["status"] == "fail" for item in variants) else "pass")
+    result["reason"] = "，".join(item["logical_model"] + " " + item["reason"] for item in variants if item["reason"])
+    result["actual"] = {item["logical_model"]: item["actual"] for item in variants}
+    result["latency_ms"] = round(sum(item["latency_ms"] for item in variants), 3)
+    result["versions"]["upstreams"] = [item["versions"].get("upstream", {}) for item in variants]
+    return result

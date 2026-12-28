@@ -1,9 +1,10 @@
 import { useRef, useState, type ChangeEvent, type ReactNode } from 'react'
-import { ArrowRight, BookOpen, ChartNoAxesCombined, History, LibraryBig, Plus, X, GitCompareArrows } from 'lucide-react'
+import { Archive, Bug, ArrowRight, BookOpen, ChartNoAxesCombined, History, LibraryBig, Plus, X, GitCompareArrows } from 'lucide-react'
 import { api, type User } from './api'
 import { EvalFrame, explain, percent, ReadState, useRead, useCollection, when, type Page } from './EvalFrame'
 import { Dictionary, Library, RunForm, stages, targets, judges, type Metric, type Run, type Scenario, type Setup } from './EvalCases'
 import { Preflight, Report } from './EvalReport'
+import { Suites, Badcases } from './Governance'
 import { ModelCheck } from './ModelCheck'
 import './atlas.css'
 import './product.css'
@@ -11,11 +12,13 @@ import './product.css'
 const pages: Page[] = [
   { name: '评测报告', icon: ChartNoAxesCombined, description: '核对各维度的执行结果，追踪失败原因与安全门禁。' },
   { name: '用例库', icon: LibraryBig, description: '从内置场景和脱敏样本中选取需要回放的用例。' },
+  { name: '评测套件', icon: Archive, description: '按冻结的场景版本回放外部服务，分别核对目标响应与本地隔离检查。' },
+  { name: '失败回流', icon: Bug, description: '提取反复失败的样本，查看最近证据并固化回归用例。' },
   { name: '运行历史', icon: History, description: '查看不同版本的执行进度、通过率与放行记录。' },
   { name: '模型对照', icon: GitCompareArrows, description: '用同一问题和已审事实验证基础模型、监督微调与偏好对齐的实际输出。' },
   { name: '指标字典', icon: BookOpen, description: '七个计分维度与独立安全门禁，按执行层级核对判定口径。' },
 ]
-const [report, library, history, models, dictionary] = pages
+const [report, library, suites, failures, history, models, dictionary] = pages
 
 /** 列出可回看的评测。参数 props 包含 Run 数组及选择运行的回调，返回筛选表格节点，不抛异常。 */
 function Runs({ runs, select }: { runs: Run[], select: (id: string) => void }) {
@@ -28,8 +31,8 @@ function Runs({ runs, select }: { runs: Run[], select: (id: string) => void }) {
     /** 切到此行报告。无参数，无返回值，不抛异常。 */
     function open() { select(run.id) }
     rows.push(<tr key={run.id}><td><strong>{targets[run.target]}</strong><br /><small className="mono">{run.id.slice(0, 8)}</small></td>
-      <td>{when(run.created_at)}</td><td>{stages[run.status]} · {run.completed}/{run.total}</td><td className="num">{run.completed ? percent(run.score) : '—'}</td>
-      <td><span className={'badge ' + (run.gate ? 'success' : run.status === 'completed' ? 'danger' : 'neutral')}>{run.gate ? '放行' : '未放行'}</span></td>
+      <td>{when(run.created_at)}</td><td>{stages[run.status]} · {run.completed}/{run.total}</td><td className="num">{run.completed && run.total > run.safety.total ? percent(run.score) : '—'}</td>
+      <td><span className={'badge ' + (run.gate ? 'success' : run.status === 'completed' ? 'danger' : 'neutral')}>{run.gate ? '通过' : '未通过'}</span><br /><small>{run.receipt?.eligible ? '可签收' : '未签收'}</small></td>
       <td><button className="link" onClick={open}>查看报告<ArrowRight /></button></td></tr>)
   }
   return <section className="panel"><div className="panel-head"><h2>运行记录 <small>{rows.length} 次</small></h2>
@@ -49,6 +52,8 @@ export default function Product({ user }: { user: User }) {
   const [page, setPage] = useState(report)
   const [version, setVersion] = useState(0)
   const [runId, setRunId] = useState('')
+  const [suiteId, setSuiteId] = useState('')
+  const [traceId, setTraceId] = useState('')
   const [caseId, setCaseId] = useState('')
   const [setup, setSetup] = useState<Setup | null>(null)
   const [busy, setBusy] = useState(false)
@@ -72,10 +77,12 @@ export default function Product({ user }: { user: User }) {
   function select(next: Page) { if (!lock.current) { dismiss(); setPage(next); setSetup(null); setCaseId('') } }
   /** 查看历史。无参数，无返回值，不抛异常。 */
   function viewHistory() { select(history) }
-  /** 查看指定运行。参数 id 为运行编号字符串，无返回值，不抛异常。 */
-  function view(id: string) { select(report); setRunId(id); window.scrollTo(0, 0) }
+  /** 查看指定运行。参数 id 为运行编号、trace 为可选追踪编号字符串，无返回值，不抛异常。 */
+  function view(id: string, trace = '') { if (lock.current) return; select(report); setTraceId(trace); setRunId(id); window.scrollTo(0, 0) }
+  /** 进入用例库。无参数，无返回值，不抛异常。 */
+  function chooseCases() { select(library) }
   /** 载入评测设置。参数 preset 为 Setup 对象，无返回值，不抛异常。 */
-  function start(preset: Setup) { dismiss(); setSetup(preset); window.scrollTo(0, 0) }
+  function start(preset: Setup) { if (lock.current) return; dismiss(); setTraceId(''); setSetup(preset); window.scrollTo(0, 0) }
   /** 新建整套运行。无参数，无返回值，不抛异常。 */
   function create() { start({ ids: [] }) }
   /** 登记当前受审内置清单。无参数，无返回值，接口异常在工作区展示。 */
@@ -103,10 +110,14 @@ export default function Product({ user }: { user: User }) {
       if (path === '/api/catalog/sync') {
         message = '已同步本店内置用例，共 ' + result.total + ' 条。'
         setCaseId('')
-      } else if (path.endsWith('/feedback') || path === '/api/cases') {
+      } else if (path === '/api/suites') {
+        setSuiteId(result.id)
+        setPage(suites)
+      } else if (path.endsWith('/feedback') || path === '/api/cases' || path.endsWith('/versions')) {
         setCaseId(result.id)
         setPage(library)
       } else {
+        setTraceId('')
         setRunId(result.id)
         setPage(report)
       }
@@ -125,8 +136,8 @@ export default function Product({ user }: { user: User }) {
   return <EvalFrame user={user} pages={pages} page={page} select={select} refresh={refresh}
     mode={page === models ? '训练服务' : setup ? '评测设置' : !current.data ? '评测工作区' :
       current.data.judge !== 'offline' ? judges[current.data.judge] ?? current.data.judge :
-      current.data.target === 'advisor' || current.data.target === 'harness' ? '外部回放' : '离线评测'}
-    actions={allowed && !setup && page !== dictionary && page !== models && <div className="actions">
+      ['advisor', 'harness', 'gateway'].includes(current.data.target) ? '外部回放' : '离线评测'}
+    actions={allowed && !setup && page !== dictionary && page !== models && page !== suites && page !== failures && <div className="actions">
       {user.role === 'admin' && (page === library || (page === report && !currentId)) &&
         <button onClick={syncCatalog} disabled={busy}>同步内置用例</button>}
       <button className="primary" disabled={busy || !runs.data} onClick={create}><Plus />新建评测</button></div>}>
@@ -138,9 +149,11 @@ export default function Product({ user }: { user: User }) {
     {(page === history || setup) && runs.loadMore}
     {metrics.data && scenarios.data && runs.data && !pending && !error && (setup ?
       <RunForm preset={setup} runs={runs.data.items} busy={busy} write={write} close={close} /> :
-      page === report ? current.data ? <Report key={current.data.id} {...controls} run={current.data} metrics={metrics.data.items} history={viewHistory} /> :
-        <Preflight partial={scenarios.partial} metrics={metrics.data.items} cases={scenarios.data.items} start={start} /> :
-      page === library ? <Library metrics={metrics.data.items} cases={scenarios.data.items} initial={caseId} {...controls} /> :
+      page === report ? current.data ? <Report initialTrace={traceId} key={current.data.id} {...controls} run={current.data} metrics={metrics.data.items} history={viewHistory} /> :
+        <Preflight chooseCases={chooseCases} partial={scenarios.partial} metrics={metrics.data.items} cases={scenarios.data.items} start={start} /> :
+      page === library ? <Library review={user.role === 'admin' || user.role === 'reviewer'} metrics={metrics.data.items} cases={scenarios.data.items} initial={caseId} {...controls} /> :
+      page === suites ? <Suites {...controls} library={chooseCases} selected={suiteId} /> :
+      page === failures ? <Badcases {...controls} metrics={metrics.data.items} view={view} /> :
       page === models ? <ModelCheck version={version} refresh={refresh} /> : page === history ? <Runs runs={runs.data.items} select={view} /> : <Dictionary metrics={metrics.data.items} layers={metrics.data.layers} />)}
   </EvalFrame>
 }

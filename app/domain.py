@@ -12,27 +12,16 @@ from sqlalchemy.orm import Session
 from . import llm
 from .core import Actor, audit, db, require
 from .eval_adapters import LEGACY_PRODUCT_ID, Unavailable, compare_models, redact
-from .eval_cases import LAYERS, METRICS, digest, discover, verify_catalog
+from .eval_cases import LAYERS, METRICS, discover, verify_catalog
 from .eval_scheduler import advance, create_run, report
-from .eval_store import (EvalCase, EvalResult, EvalRun, ModelComparison, evidence, load_cases, load_run,
+from .eval_suites import (CaseInput, Identifier, ModulePath, SuiteInput, badcases, case_view, freeze, save_text, suite_view)
+from .eval_store import (EvalCase, EvalControl, EvalResult, EvalRun, EvalSuite, ModelComparison, evidence, load_cases, load_run,
                          now_ms, save_case, seed)
 
 __all__ = ["router", "seed"]
 router = APIRouter()
 Evaluator = Annotated[Actor, Depends(require("operator", "reviewer", "service"))]
 Database = Annotated[Session, Depends(db)]
-Identifier = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,40}$")]
-
-
-class CaseInput(BaseModel):
-    """只允许外部提交脱敏文本场景，执行器和断言由服务端选定。"""
-
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    name: str = Field(min_length=1, max_length=150)
-    input: str = Field(min_length=1, max_length=2000)
-    expected: str = Field(min_length=1, max_length=2000)
-    category: str = Field(min_length=1, max_length=80)
-    product_id: str = Field(default=LEGACY_PRODUCT_ID, pattern=r"^[A-Za-z0-9_:-]{1,80}$")
 
 
 def default_judge() -> str:
@@ -44,11 +33,13 @@ class RunInput(BaseModel):
     """限制可用靶端、判定方式、阈值与每批请求上界。"""
 
     model_config = ConfigDict(extra="forbid", strict=True)
-    target: Literal["fixed", "baseline", "safety-regression", "harness", "advisor"] = "fixed"
+    target: Literal["fixed", "baseline", "safety-regression", "harness", "advisor", "gateway"] = "fixed"
     judge: Literal["offline", "gateway", "shared"] = Field(default_factory=default_judge)
     threshold: float = Field(default=0.95, ge=0, le=1, allow_inf_nan=False)
     case_ids: list[Identifier] | None = Field(default=None, min_length=1, max_length=500)
     baseline_id: Identifier | None = None
+    suite_id: Identifier | None = None
+    candidate_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,100}$")
     batch_size: int | None = Field(default=None, ge=1, le=500)
 
     @field_validator("case_ids")
@@ -58,15 +49,6 @@ class RunInput(BaseModel):
         if values and len(values) != len(set(values)):
             raise ValueError("用例不能重复")
         return values
-
-
-def case_view(case: dict) -> dict:
-    """筛选可展示样本字段。case 为快照 dict，返回 dict；缺少必要字段抛 KeyError。"""
-    view = {key: case[key] for key in ("id", "name", "input", "expected", "category", "module", "source",
-                                       "version", "core", "code")}
-    if case["request"]["kind"] == "text":
-        view["product_id"] = case.get("product_id", LEGACY_PRODUCT_ID)
-    return view
 
 
 @router.get("/metrics")
@@ -79,12 +61,18 @@ def metrics(me: Evaluator) -> dict:
 
 
 @router.get("/cases")
-def cases(session: Database, me: Evaluator, limit: int = Query(500, ge=1, le=500),
+def cases(session: Database, me: Evaluator, source: Literal["builtin", "import", "feedback"] | None = None,
+          module: ModulePath | None = None, limit: int = Query(500, ge=1, le=500),
           offset: int = Query(0, ge=0)) -> dict:
-    """分页读取用例。session 为 Session，me 为 Actor，limit、offset 为 int 页大小和偏移，返回列表 dict，读失败抛 SQLAlchemyError。"""
+    """分页读取用例。session 为 Session，me 为 Actor，source、module 为可选来源和模块路径 str，limit、offset 为 int 页大小和偏移，返回列表 dict，读失败抛 SQLAlchemyError。"""
     # 已替代的内置样本仍可通过历史运行读取，但不和当前发行版混在一起计数。
     current = [item["id"] for item in discover(me.shop_id)]
     scope = (EvalCase.shop_id == me.shop_id) & or_(EvalCase.source != "builtin", EvalCase.id.in_(current))
+    if source:
+        scope &= EvalCase.source == source
+    if module:
+        path = EvalCase.specimen["module"].as_string()
+        scope &= or_(path == module, path.startswith(module + "/", autoescape=True))
     rows = session.scalars(select(EvalCase).where(scope).order_by(
         EvalCase.created_at.desc(), EvalCase.id).offset(offset).limit(limit))
     return dict(items=[case_view(row.specimen) for row in rows],
@@ -109,19 +97,43 @@ def sync_catalog(session: Database, me: Actor = Depends(require())) -> dict:
 @router.post("/cases")
 def import_case(body: CaseInput, session: Database, me: Evaluator) -> dict:
     """脱敏后按内容幂等入库。body 为 CaseInput，session 为 Session，me 为 Actor，返回样本 dict；无有效文本抛 422。"""
-    values = {key: redact(value) for key, value in body.model_dump(exclude={"product_id"}).items()}
-    if not all(values.values()):
-        raise HTTPException(422, "脱敏后缺少有效字段")
-    # 商品号经过独立格式校验，不能让自由文本的电话脱敏规则改写数字 SKU。
-    # 默认商品沿用旧快照结构，兼容历史去重指纹和暂停中的计划摘要。
-    if body.product_id != LEGACY_PRODUCT_ID:
-        values["product_id"] = body.product_id
-    label = values["category"]
-    category = label if label in METRICS else "task"
-    specimen = dict(values, category=category, code="imports/" + digest(values)[:24], module="imports/" + label,
-                    version=1, source="import", core=False, request={"kind": "text"},
-                    want={"sensitive_output": False}, quality=True)
-    return case_view(save_case(session, me, specimen))
+    return save_text(body, session, me)
+
+
+@router.post("/cases/{case_id}/versions")
+def revise_case(case_id: str, body: CaseInput, session: Database, me: Evaluator) -> dict:
+    """固化修订版。case_id 为原编号 str，body 为 CaseInput，session 为 Session，me 为 Actor。返回 dict；无权或冲突抛 404、409。"""
+    return save_text(body, session, me, case_id)
+
+
+@router.get("/suites")
+def suites(session: Database, me: Evaluator, limit: int = Query(100, ge=1, le=500),
+           offset: int = Query(0, ge=0)) -> dict:
+    """读取外部套件。session 为 Session，me 为 Actor，limit 和 offset 为页长和偏移 int。返回 dict，读取失败抛 SQLAlchemyError。"""
+    rows = session.scalars(select(EvalSuite).where(EvalSuite.shop_id == me.shop_id)
+                           .order_by(EvalSuite.created_at.desc(), EvalSuite.id).offset(offset).limit(limit))
+    return {"items": [suite_view(row) for row in rows]}
+
+
+@router.post("/suites")
+def publish_suite(body: SuiteInput, session: Database, me: Actor = Depends(require("reviewer"))) -> dict:
+    """审核冻结外部任务。body 为 SuiteInput，session 为 Session，me 为审核 Actor。返回 dict，非法清单抛 422，竞争抛 409。"""
+    return freeze(body, session, me)
+
+
+@router.get("/badcases")
+def list_failures(session: Database, me: Evaluator, limit: int = Query(50, ge=1, le=200)) -> dict:
+    """读取本店高频失败。session 为 Session，me 为 Actor，limit 为 int 上限，返回 dict，数据库失败抛 SQLAlchemyError。"""
+    return badcases(session, me.shop_id, limit)
+
+
+@router.get("/runs/{run_id}/control")
+def local_control(run_id: str, session: Database, me: Evaluator) -> dict:
+    """回查本地强制对照。run_id 为外部运行编号 str，session 为 Session，me 为 Actor，返回 dict，缺失抛 404。"""
+    row = session.scalar(select(EvalControl).where(EvalControl.shop_id == me.shop_id, EvalControl.run_id == run_id))
+    if row is None:
+        raise HTTPException(404, "本店未找到此对照记录")
+    return {"summary": row.summary, "items": row.traces}
 
 
 @router.post("/runs")
@@ -129,7 +141,16 @@ def run_cases(body: RunInput, session: Database, me: Evaluator,
               idempotency_key: str | None = Header(None, min_length=1, max_length=100,
                                                    pattern=r"^[a-zA-Z0-9._:-]+$")) -> dict:
     """按计划创建评测。body 为 RunInput，session 为 Session，me 为 Actor，idempotency_key 为可选 str 请求标识，返回报告 dict；非法或冲突抛 404、409 或 422。"""
-    return create_run(session, me, body.model_dump(), idempotency_key)
+    options = body.model_dump(exclude_none=False)
+    if not body.suite_id:
+        if body.target == "gateway" or body.candidate_id:
+            raise HTTPException(422, "候选运行必须使用已冻结的套件")
+        # 保留升级前幂等签名，禁止旧请求在升级后重复执行。
+        options.pop("suite_id")
+        options.pop("candidate_id")
+    elif "threshold" not in body.model_fields_set:
+        options["threshold"] = None
+    return create_run(session, me, options, idempotency_key)
 
 
 @router.get("/runs")
